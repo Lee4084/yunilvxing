@@ -15,6 +15,7 @@ enum Root: String, CaseIterable {
   }
 }
 enum Route: Hashable {
+  case aiTrip
   case discover(Int)
   case detail(Journey)
   case cityPlan(CityPlan)
@@ -166,6 +167,7 @@ struct RootStack: View {
       if let draft = binding(id) { ContactPage(draft: draft.wrappedValue, submitted: submitted) }
     case .library: LocalShelf(open: open)
     case .records: RecordsPage(open: open)
+    case .aiTrip: AITripPage(submitted: submitted)
     case .help: HelpPage()
     }
   }
@@ -176,7 +178,7 @@ struct RootStack: View {
       set: { library.save($0) })
   }
   var home: some View {
-    TravelPage {
+    HomeInspirationPage {
       if let receipt = library.data.receipts?.first(where: { $0.id == homeSubmission }) {
         Panel("行程愿望单已接收") {
           Text(receipt.name)
@@ -192,6 +194,7 @@ struct RootStack: View {
         Button("直接设计我的旅行") { selectedTab = .design }
           .buttonStyle(WelcomeButtonStyle(symbol: "arrow.right"))
       }
+      AITripEntry { open(.aiTrip) }
       if let draft = library.data.drafts.first { draftRow(draft) }
       Text("选一处出发心境").font(.travel(.title2))
       ScrollView(.horizontal, showsIndicators: false) {
@@ -222,6 +225,7 @@ struct RootStack: View {
       Cover(
         image: "hills", eyebrow: "YOUR STORY, YOUR JOURNEY", title: "把心愿，\n写进旅程。",
         subtitle: "五个轻松的步骤，整理你真正期待的体验。", album: .design)
+      AITripEntry { open(.aiTrip) }
       MainButton("新建一段旅行") {
         let draft = Draft()
         if library.save(draft) { open(.chapter(draft.id, 0, editing: false)) }

@@ -133,9 +133,18 @@ struct WishbookService {
     // Same account, draft and content retain the key after a timeout or app restart.
     let identity = "travel-wishbook/v1/\(login.appUser.id)/\(draftID)/\(text)"
     let key = SHA256.hash(data: Data(identity.utf8)).map { String(format: "%02x", $0) }.joined()
-    return try await post("forms/travel-wishbook/submissions",
-      body: ["formVersion": 1, "values": ["wishbook": text]],
-      token: login.accessToken, key: key)
+    let trace = SubmissionTrace(idempotencyKey: key)
+    trace.record("request", textBytes: text.utf8.count)
+    do {
+      let result: WishAcknowledgement = try await post("forms/travel-wishbook/submissions",
+        body: ["formVersion": 1, "values": ["wishbook": text]],
+        token: login.accessToken, key: key, trace: trace)
+      trace.record("success", submissionID: result.submissionId)
+      return result
+    } catch {
+      trace.record("failure", error: error)
+      throw error
+    }
   }
 
   static func retryDelay(from header: String?, relativeTo now: Date = Date()) -> Int? {
@@ -153,8 +162,8 @@ struct WishbookService {
   }
 
   private func post<Value: Decodable>(_ path: String, body: [String: Any],
-    token: String? = nil, key: String? = nil) async throws -> Value {
-    let data = try await perform(path, body: body, token: token, key: key)
+    token: String? = nil, key: String? = nil, trace: SubmissionTrace? = nil) async throws -> Value {
+    let data = try await perform(path, body: body, token: token, key: key, trace: trace)
     guard let envelope = try? JSONDecoder().decode(WishEnvelope<Value>.self, from: data) else {
       throw WishServiceError.invalidResponse
     }
@@ -166,7 +175,7 @@ struct WishbookService {
     catch WishServiceError.http(401, _, _) { /* The session is already invalid. */ }
   }
 
-  private func perform(_ path: String, body: [String: Any], token: String? = nil, key: String? = nil) async throws -> Data {
+  private func perform(_ path: String, body: [String: Any], token: String? = nil, key: String? = nil, trace: SubmissionTrace? = nil) async throws -> Data {
     guard let base = Self.baseURL else { throw WishServiceError.unavailable }
     var request = URLRequest(url: base.appendingPathComponent(path))
     request.httpMethod = "POST"
@@ -178,6 +187,13 @@ struct WishbookService {
     if let key { request.setValue(key, forHTTPHeaderField: "Idempotency-Key") }
     let (data, response) = try await session.data(for: request)
     guard let http = response as? HTTPURLResponse else { throw WishServiceError.invalidResponse }
+    if let trace {
+      let envelope = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+      let detail = envelope?["error"] as? [String: Any]
+      let reference = [envelope?["requestId"] as? String, detail?["requestId"] as? String,
+        http.value(forHTTPHeaderField: "X-Request-Id")].compactMap { SubmissionTrace.safeID($0) }.first
+      trace.record("response", httpStatus: http.statusCode, requestID: reference)
+    }
     guard [200, 201, 204].contains(http.statusCode) else {
       let error = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
       let detail = error?["error"] as? [String: Any]
@@ -207,5 +223,70 @@ struct WishbookService {
       throw WishServiceError.http(status: http.statusCode, code: code, requestID: reference)
     }
     return data
+  }
+}
+
+private struct SubmissionTrace {
+  let id = UUID().uuidString.lowercased()
+  let started = ProcessInfo.processInfo.systemUptime
+  let idempotencyKey: String
+
+  static func safeID(_ value: String?) -> String? {
+    guard let value else { return nil }
+    if let uuid = UUID(uuidString: value) { return uuid.uuidString.lowercased() }
+    guard value.utf8.count == 32,
+      value.utf8.allSatisfy({ (48...57).contains($0) || (65...70).contains($0) || (97...102).contains($0) })
+    else { return nil }
+    return value.lowercased()
+  }
+
+  func record(_ event: String, textBytes: Int? = nil, httpStatus: Int? = nil,
+    requestID: String? = nil, submissionID: UUID? = nil, error: Error? = nil) {
+    var fields: [String: Any] = [
+      "event": event, "attempt": id, "method": "POST", "form_version": 1,
+      "endpoint": WishbookService.baseURL?.appendingPathComponent("forms/travel-wishbook/submissions").absoluteString ?? "unconfigured",
+      "app_key": TravelLoginConfiguration.appKey,
+      "idempotency_prefix": String(idempotencyKey.prefix(12)),
+      "elapsed_ms": Int((ProcessInfo.processInfo.systemUptime - started) * 1000),
+    ]
+    if let textBytes { fields["text_utf8_bytes"] = textBytes }
+    if let httpStatus { fields["http_status"] = httpStatus }
+    if let reference = Self.safeID(requestID) { fields["request_id"] = reference }
+    if let submissionID { fields["submission_id"] = submissionID.uuidString.lowercased() }
+    if let error {
+      if let issue = error as? WishServiceError {
+        switch issue {
+        case let .http(status, code, reference):
+          fields["http_status"] = status
+          if let code, code.range(of: #"^[A-Z_]{2,64}$"#, options: .regularExpression) != nil {
+            fields["error_code"] = code
+          }
+          fields["request_id"] = Self.safeID(reference)
+          fields["failure_kind"] = "http"
+        case let .rateLimited(seconds, reference):
+          fields["http_status"] = 429
+          fields["retry_after_seconds"] = seconds
+          fields["request_id"] = reference?.uuidString.lowercased()
+          fields["failure_kind"] = "rate_limited"
+        case .invalidResponse: fields["failure_kind"] = "invalid_response"
+        case .unavailable: fields["failure_kind"] = "unconfigured"
+        case .invalidPhone: fields["failure_kind"] = "invalid_phone"
+        case .invalidCode: fields["failure_kind"] = "invalid_code"
+        }
+      } else if let network = error as? URLError {
+        fields["failure_kind"] = "network"
+        fields["url_error_code"] = network.errorCode
+      } else if error is CancellationError {
+        fields["failure_kind"] = "cancelled"
+      } else {
+        fields["failure_kind"] = "encoding_or_unexpected"
+      }
+    }
+    // Only explicitly selected metadata is logged. Never serialize request bodies,
+    // response bodies, Authorization headers, phone numbers, or SDK credentials.
+    if let data = try? JSONSerialization.data(withJSONObject: fields, options: [.sortedKeys]),
+      let line = String(data: data, encoding: .utf8) {
+      print("[LeadSubmission] " + line)
+    }
   }
 }

@@ -134,6 +134,20 @@ struct TravelSession: Codable {
     return refreshed
   }
 
+  func planTrip(content: String, history: [AITripTurn]) async throws -> String {
+    guard let original = session else { throw AITripError.http(401) }
+    let marker = generation
+    let login = original.canUseAccess(at: Date()) ? original.login : try await renew(original)
+    let answer: String
+    do { answer = try await AITripService().generate(content: content, history: history, token: login.accessToken) }
+    catch AITripError.http(401) {
+      let renewed = try await renew(original)
+      answer = try await AITripService().generate(content: content, history: history, token: renewed.accessToken)
+    }
+    guard generation == marker else { throw CancellationError() }
+    return answer
+  }
+
   func submit(draftID: UUID, text: String) async throws -> WishAcknowledgement {
     guard let original = session else { throw WishServiceError.unavailable }
     if original.canUseAccess(at: Date()) {
